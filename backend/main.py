@@ -67,8 +67,8 @@ async def get_current_user(
 
 def start_of_current_week() -> datetime:
     now = datetime.now(timezone.utc)
-    return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-
+    days_since_sunday = (now.weekday() + 1) % 7
+    return (now - timedelta(days=days_since_sunday)).replace(hour=0, minute=0, second=0, microsecond=0)
 # --- Auth Endpoints ---
 
 @app.post("/auth/register")
@@ -242,6 +242,61 @@ async def log_gym_event(data: GymEventCreate, user: User = Depends(get_current_u
         "current_streak": user.current_streak,
         "upgrades": upgrades
     }
+
+@app.get("/events")
+async def list_gym_events(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    events_res = await db.execute(
+        select(GymEvent)
+        .where(GymEvent.user_id == user.id)
+        .order_by(GymEvent.created_at.desc())
+    )
+    events = events_res.scalars().all()
+
+    response = []
+    for event in events:
+        entries_res = await db.execute(
+            select(GymEventEntry).where(GymEventEntry.event_id == event.id)
+        )
+        entries = entries_res.scalars().all()
+        response.append({
+            "id": event.id,
+            "date": event.created_at.strftime("%Y-%m-%d"),
+            "note": event.notes or "",
+            "entries": [
+                {
+                    "name": entry.exercise_name,
+                    "type": entry.metric_type.value,
+                    "value": entry.value,
+                    "isPR": bool(entry.was_pr_upgrade),
+                }
+                for entry in entries
+            ],
+        })
+    return response
+
+
+@app.delete("/events/{event_id}")
+async def delete_gym_event(
+    event_id: int,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    event_res = await db.execute(
+        select(GymEvent).where(GymEvent.id == event_id, GymEvent.user_id == user.id)
+    )
+    event = event_res.scalar_one_or_none()
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+
+    entries_res = await db.execute(
+        select(GymEventEntry).where(GymEventEntry.event_id == event.id)
+    )
+    for entry in entries_res.scalars().all():
+        await db.delete(entry)
+
+    await db.delete(event)
+    await db.commit()
+    return {"deleted": event_id}
 
 # --- Prometheus Scrape Endpoint ---
 
